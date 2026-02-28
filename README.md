@@ -1,8 +1,15 @@
-# mcp-server-colab-exec
+# mcp-server-colab-exec-pro
 
-<!-- mcp-name: io.github.pdwi2020/mcp-server-colab-exec -->
+<!-- mcp-name: io.github.pdwi2020/mcp-server-colab-exec-pro -->
 
-MCP server that allocates Google Colab GPU runtimes (T4/L4) and executes Python code on them. Lets any MCP-compatible AI assistant — Claude Code, Claude Desktop, Gemini CLI, Cline, and others — run GPU-accelerated code (CUDA, PyTorch, TensorFlow) without local GPU hardware.
+A fork of `mcp-server-colab-exec` with production-oriented orchestration features:
+
+- **Persistent session** (reuse warm runtime/kernel across jobs)
+- **Warm runtime** tool (pre-allocate L4/T4 and keep alive)
+- **Queue job execution** (submit + poll/list)
+- **Smart retry** for transient Colab allocation errors (429/500/503), including L4 shape fallback
+
+Like the upstream server, it allocates Google Colab GPU runtimes (T4/L4) and executes Python code for MCP clients (Claude Code, Claude Desktop, Gemini CLI, Cline, etc.).
 
 ## Prerequisites
 
@@ -12,14 +19,18 @@ MCP server that allocates Google Colab GPU runtimes (T4/L4) and executes Python 
 
 ## Installation
 
+Local development install:
+
 ```bash
-pip install mcp-server-colab-exec
+git clone <your-fork-url> mcp-server-colab-exec-pro
+cd mcp-server-colab-exec-pro
+pip install -e .
 ```
 
-Or run directly with `uvx`:
+Run server:
 
 ```bash
-uvx mcp-server-colab-exec
+mcp-server-colab-exec
 ```
 
 ## Configuration
@@ -65,6 +76,18 @@ gemini mcp add colab-exec -- mcp-server-colab-exec
 ```
 
 ## Tools
+
+### New orchestration tools (pro)
+
+- `colab_warm_runtime(accelerator="L4", ttl_seconds=3600, max_retries=8)`
+- `colab_runtime_status()`
+- `colab_release_runtime()`
+- `colab_execute_persistent(code, accelerator="L4", timeout=300, ttl_seconds=3600, max_exec_retries=2)`
+- `colab_queue_submit(code, accelerator="L4", timeout=300, ttl_seconds=3600)`
+- `colab_queue_status(job_id)`
+- `colab_queue_list(limit=20)`
+
+### Existing execution tools (cold run)
 
 ### `colab_execute`
 

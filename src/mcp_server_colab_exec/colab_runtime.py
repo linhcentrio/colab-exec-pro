@@ -7,6 +7,7 @@ and executing Python code on them via the Jupyter kernel WebSocket protocol.
 import io
 import json
 import os
+import random
 import re
 import sys
 import threading
@@ -45,7 +46,8 @@ CLIENT_CONFIG = {
 
 TOKEN_CACHE_DIR = os.path.expanduser("~/.config/colab-exec")
 TOKEN_CACHE_PATH = os.path.join(TOKEN_CACHE_DIR, "token.json")
-HIGHMEM_ONLY_ACCELERATORS = {"L4", "V28", "V5E1", "V6E1"}
+# NOTE: L4 không phải lúc nào cũng cần shape=hm; ép hm có thể gây 503 trên một số vùng/account.
+HIGHMEM_ONLY_ACCELERATORS = {"V28", "V5E1", "V6E1"}
 EPHEMERAL_AUTH_TYPES = {"dfs_ephemeral", "auth_user_ephemeral"}
 
 
@@ -112,7 +114,7 @@ def generate_notebook_hash() -> str:
     return raw_uuid.replace("-", "_") + "." * (44 - len(raw_uuid))
 
 
-def _build_assign_params(nbh: str, accelerator: str) -> dict:
+def _build_assign_params(nbh: str, accelerator: str, force_highmem: bool | None = None) -> dict:
     params = {
         "nbh": nbh,
         "authuser": "0",
@@ -120,7 +122,10 @@ def _build_assign_params(nbh: str, accelerator: str) -> dict:
     if accelerator:
         params["variant"] = "GPU"
         params["accelerator"] = accelerator
-        if accelerator in HIGHMEM_ONLY_ACCELERATORS:
+        use_hm = (accelerator in HIGHMEM_ONLY_ACCELERATORS)
+        if force_highmem is not None:
+            use_hm = force_highmem
+        if use_hm:
             params["shape"] = "hm"
     return params
 
@@ -139,14 +144,13 @@ def _parse_assignment(assignment: dict) -> dict:
 
 # ── Runtime allocation ───────────────────────────────────────────────────────
 
-def allocate_runtime(token: str, accelerator: str = "T4") -> dict:
-    """Allocate a Colab GPU runtime. Returns dict with endpoint + proxy info."""
+def _allocate_runtime_once(token: str, accelerator: str = "T4", force_highmem: bool | None = None) -> dict:
+    """Single allocate attempt (GET assign token + POST assign)."""
     nbh = generate_notebook_hash()
-    params = _build_assign_params(nbh, accelerator)
+    params = _build_assign_params(nbh, accelerator, force_highmem=force_highmem)
     headers = _colab_headers(token)
 
     # Step 1: GET to obtain XSRF token
-    print(f"[colab-exec] Requesting {accelerator} runtime...", file=sys.stderr)
     r = requests.get(f"{COLAB_API}/tun/m/assign", params=params, headers=headers, timeout=30)
     r.raise_for_status()
     data = _strip_xssi(r.text)
@@ -154,7 +158,6 @@ def allocate_runtime(token: str, accelerator: str = "T4") -> dict:
     # If already assigned, GET may return an assignment directly.
     parsed = _parse_assignment(data)
     if parsed["endpoint"] and parsed["proxy_url"] and parsed["proxy_token"]:
-        print(f"[colab-exec] Reusing existing runtime: endpoint={parsed['endpoint']}", file=sys.stderr)
         return {
             **parsed,
             "xsrf_token": None,
@@ -178,12 +181,8 @@ def allocate_runtime(token: str, accelerator: str = "T4") -> dict:
     assignment = _strip_xssi(r.text)
 
     parsed = _parse_assignment(assignment)
-
     if not parsed["endpoint"] or not parsed["proxy_url"] or not parsed["proxy_token"]:
         raise RuntimeError(f"Incomplete assignment response: {json.dumps(assignment, indent=2)}")
-
-    print(f"[colab-exec] Runtime allocated: endpoint={parsed['endpoint']}", file=sys.stderr)
-    print(f"[colab-exec] Proxy URL: {parsed['proxy_url']}", file=sys.stderr)
 
     return {
         **parsed,
@@ -191,6 +190,59 @@ def allocate_runtime(token: str, accelerator: str = "T4") -> dict:
         "nbh": nbh,
         "reused": False,
     }
+
+
+def allocate_runtime(
+    token: str,
+    accelerator: str = "T4",
+    max_retries: int = 8,
+    initial_backoff: float = 2.0,
+    smart_retry: bool = True,
+) -> dict:
+    """Allocate a Colab GPU runtime with retry/backoff.
+
+    Smart retry behavior:
+    - Retries on transient errors (429/500/503)
+    - For L4, first tries default path then retries with/without highmem shape
+    - Exponential backoff + jitter
+    """
+    print(f"[colab-exec] Requesting {accelerator} runtime...", file=sys.stderr)
+
+    last_error = None
+
+    for attempt in range(1, max_retries + 1):
+        # Retry matrix for L4: try as-is, then explicit non-highmem if needed.
+        force_modes = [None]
+        if accelerator.upper() == "L4" and smart_retry:
+            force_modes = [None, False, True]
+
+        for mode in force_modes:
+            try:
+                result = _allocate_runtime_once(token, accelerator, force_highmem=mode)
+                print(f"[colab-exec] Runtime allocated: endpoint={result['endpoint']}", file=sys.stderr)
+                print(f"[colab-exec] Proxy URL: {result['proxy_url']}", file=sys.stderr)
+                return result
+            except requests.HTTPError as e:
+                status = e.response.status_code if e.response is not None else None
+                # Retry only transient classes, fail fast otherwise
+                if status not in (429, 500, 503):
+                    raise
+                last_error = e
+            except Exception as e:  # noqa: BLE001
+                last_error = e
+
+        if attempt < max_retries:
+            sleep_for = initial_backoff * (2 ** (attempt - 1))
+            sleep_for = min(sleep_for, 45.0) + random.uniform(0, 1.5)
+            print(
+                f"[colab-exec] Retry {attempt}/{max_retries} failed, sleeping {sleep_for:.1f}s...",
+                file=sys.stderr,
+            )
+            time.sleep(sleep_for)
+
+    raise RuntimeError(
+        f"Failed to allocate {accelerator} runtime after {max_retries} attempts: {last_error}"
+    )
 
 
 def unassign_runtime(token: str, endpoint: str) -> bool:

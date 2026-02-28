@@ -23,6 +23,8 @@ from .colab_runtime import (
     start_keepalive,
     unassign_runtime,
 )
+from .queue_manager import ColabJobQueue
+from .runtime_pool import RUNTIME_MANAGER
 
 mcp = FastMCP("colab-exec")
 
@@ -79,12 +81,12 @@ def _extract_artifact_b64(stdout: str) -> str | None:
 
 # ── Runtime lifecycle helper ─────────────────────────────────────────────────
 
-def _run_on_colab(code: str, accelerator: str, timeout: int) -> tuple[str, str, int]:
+def _run_on_colab(code: str, accelerator: str, timeout: int, max_retries: int = 8) -> tuple[str, str, int]:
     """Allocate a runtime, execute code, release, and return (stdout, stderr, exit_code)."""
     creds = get_credentials()
     access_token = creds.token
 
-    assignment = allocate_runtime(access_token, accelerator)
+    assignment = allocate_runtime(access_token, accelerator, max_retries=max_retries, smart_retry=True)
     stop_event = start_keepalive(access_token, assignment["endpoint"])
 
     try:
@@ -105,10 +107,107 @@ def _run_on_colab(code: str, accelerator: str, timeout: int) -> tuple[str, str, 
     return stdout, stderr, exit_code
 
 
+def _run_on_colab_persistent(
+    code: str,
+    accelerator: str,
+    timeout: int,
+    ttl_seconds: int = 3600,
+    max_exec_retries: int = 2,
+) -> tuple[str, str, int]:
+    """Execute on a warm persistent runtime/kernel."""
+    return RUNTIME_MANAGER.execute(
+        code=code,
+        accelerator=accelerator,
+        timeout=timeout,
+        ttl_seconds=ttl_seconds,
+        max_exec_retries=max_exec_retries,
+    )
+
+
+JOB_QUEUE = ColabJobQueue(_run_on_colab_persistent)
+
+
 # ── Tools ────────────────────────────────────────────────────────────────────
 
+@mcp.tool(annotations={"title": "Warm Persistent Runtime", "readOnlyHint": False, "destructiveHint": False})
+def colab_warm_runtime(accelerator: str = "L4", ttl_seconds: int = 3600, max_retries: int = 8) -> str:
+    """Warm and hold a persistent Colab runtime/kernel for repeated jobs."""
+    result = RUNTIME_MANAGER.warm(
+        accelerator=accelerator,
+        ttl_seconds=ttl_seconds,
+        max_retries=max_retries,
+    )
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool(annotations={"title": "Persistent Runtime Status", "readOnlyHint": True, "destructiveHint": False})
+def colab_runtime_status() -> str:
+    """Get current persistent runtime status."""
+    return json.dumps(RUNTIME_MANAGER.status(), indent=2)
+
+
+@mcp.tool(annotations={"title": "Release Persistent Runtime", "readOnlyHint": False, "destructiveHint": False})
+def colab_release_runtime() -> str:
+    """Release active persistent runtime immediately."""
+    return json.dumps(RUNTIME_MANAGER.release(), indent=2)
+
+
+@mcp.tool(annotations={"title": "Execute Python Code on Warm Runtime", "readOnlyHint": False, "destructiveHint": False})
+def colab_execute_persistent(
+    code: str,
+    accelerator: str = "L4",
+    timeout: int = 300,
+    ttl_seconds: int = 3600,
+    max_exec_retries: int = 2,
+) -> str:
+    """Execute code on persistent runtime (reuses warm kernel)."""
+    wrapped, num_cells = _wrap_cells(code)
+    stdout, stderr, rc = _run_on_colab_persistent(
+        wrapped,
+        accelerator=accelerator,
+        timeout=timeout,
+        ttl_seconds=ttl_seconds,
+        max_exec_retries=max_exec_retries,
+    )
+    cells = _parse_cell_output(stdout, num_cells)
+    errors = [c for c in cells if c["status"] != "ok"] if rc != 0 else []
+    result = {"cells": cells, "errors": errors, "stderr": stderr, "exit_code": rc}
+    return json.dumps(result, indent=2)
+
+
+@mcp.tool(annotations={"title": "Queue Submit", "readOnlyHint": False, "destructiveHint": False})
+def colab_queue_submit(
+    code: str,
+    accelerator: str = "L4",
+    timeout: int = 300,
+    ttl_seconds: int = 3600,
+) -> str:
+    """Submit execution job to background queue."""
+    return json.dumps(
+        JOB_QUEUE.submit(
+            code=code,
+            accelerator=accelerator,
+            timeout=timeout,
+            ttl_seconds=ttl_seconds,
+        ),
+        indent=2,
+    )
+
+
+@mcp.tool(annotations={"title": "Queue Status", "readOnlyHint": True, "destructiveHint": False})
+def colab_queue_status(job_id: str) -> str:
+    """Get status/result of queued job by id."""
+    return JOB_QUEUE.dump_json(job_id)
+
+
+@mcp.tool(annotations={"title": "Queue List", "readOnlyHint": True, "destructiveHint": False})
+def colab_queue_list(limit: int = 20) -> str:
+    """List recent queued jobs."""
+    return json.dumps(JOB_QUEUE.list(limit=limit), indent=2)
+
+
 @mcp.tool(annotations={"title": "Execute Python Code on GPU", "readOnlyHint": False, "destructiveHint": False})
-def colab_execute(code: str, accelerator: str = "T4", timeout: int = 300) -> str:
+def colab_execute(code: str, accelerator: str = "T4", timeout: int = 300, max_retries: int = 8) -> str:
     """Execute Python code on a Google Colab GPU runtime.
 
     Allocates a T4 or L4 GPU, runs the code, and returns structured JSON
@@ -118,9 +217,10 @@ def colab_execute(code: str, accelerator: str = "T4", timeout: int = 300) -> str
         code: Python code to execute on the Colab GPU runtime.
         accelerator: GPU type — "T4" (free-tier) or "L4" (premium). Default: "T4".
         timeout: Max execution time in seconds. Default: 300.
+        max_retries: Runtime allocation retries for transient errors. Default: 8.
     """
     wrapped, num_cells = _wrap_cells(code)
-    stdout, stderr, rc = _run_on_colab(wrapped, accelerator, timeout)
+    stdout, stderr, rc = _run_on_colab(wrapped, accelerator, timeout, max_retries=max_retries)
     cells = _parse_cell_output(stdout, num_cells)
     errors = [c for c in cells if c["status"] != "ok"] if rc != 0 else []
     result = {"cells": cells, "errors": errors, "stderr": stderr, "exit_code": rc}
@@ -128,7 +228,7 @@ def colab_execute(code: str, accelerator: str = "T4", timeout: int = 300) -> str
 
 
 @mcp.tool(annotations={"title": "Execute Python File on GPU", "readOnlyHint": False, "destructiveHint": False})
-def colab_execute_file(file_path: str, accelerator: str = "T4", timeout: int = 300) -> str:
+def colab_execute_file(file_path: str, accelerator: str = "T4", timeout: int = 300, max_retries: int = 8) -> str:
     """Execute a local Python file on a Google Colab GPU runtime.
 
     Reads the file contents and sends them for execution on a Colab GPU.
@@ -137,6 +237,7 @@ def colab_execute_file(file_path: str, accelerator: str = "T4", timeout: int = 3
         file_path: Path to a local .py file to execute on Colab.
         accelerator: GPU type — "T4" (free-tier) or "L4" (premium). Default: "T4".
         timeout: Max execution time in seconds. Default: 300.
+        max_retries: Runtime allocation retries for transient errors. Default: 8.
     """
     file_path = os.path.expanduser(file_path)
     if not os.path.isfile(file_path):
@@ -145,7 +246,7 @@ def colab_execute_file(file_path: str, accelerator: str = "T4", timeout: int = 3
         code = f.read()
 
     wrapped, num_cells = _wrap_cells(code)
-    stdout, stderr, rc = _run_on_colab(wrapped, accelerator, timeout)
+    stdout, stderr, rc = _run_on_colab(wrapped, accelerator, timeout, max_retries=max_retries)
     cells = _parse_cell_output(stdout, num_cells)
     errors = [c for c in cells if c["status"] != "ok"] if rc != 0 else []
     result = {"cells": cells, "errors": errors, "stderr": stderr, "exit_code": rc}
@@ -154,7 +255,11 @@ def colab_execute_file(file_path: str, accelerator: str = "T4", timeout: int = 3
 
 @mcp.tool(annotations={"title": "Execute Code and Download Artifacts", "readOnlyHint": False, "destructiveHint": False})
 def colab_execute_notebook(
-    code: str, output_dir: str, accelerator: str = "T4", timeout: int = 300
+    code: str,
+    output_dir: str,
+    accelerator: str = "T4",
+    timeout: int = 300,
+    max_retries: int = 8,
 ) -> str:
     """Execute Python code on Colab GPU and collect generated artifacts.
 
@@ -166,6 +271,7 @@ def colab_execute_notebook(
         output_dir: Local directory to save the artifacts zip and extracted files.
         accelerator: GPU type — "T4" (free-tier) or "L4" (premium). Default: "T4".
         timeout: Max execution time in seconds. Default: 300.
+        max_retries: Runtime allocation retries for transient errors. Default: 8.
     """
     output_dir = os.path.expanduser(output_dir)
     os.makedirs(output_dir, exist_ok=True)
@@ -215,7 +321,7 @@ else:
 '''
     full_code = code + artifact_code
     wrapped, num_cells = _wrap_cells(full_code)
-    stdout, stderr, rc = _run_on_colab(wrapped, accelerator, timeout)
+    stdout, stderr, rc = _run_on_colab(wrapped, accelerator, timeout, max_retries=max_retries)
     cells = _parse_cell_output(stdout, num_cells)
     errors = [c for c in cells if c["status"] != "ok"] if rc != 0 else []
 
