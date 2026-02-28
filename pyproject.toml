@@ -3,13 +3,16 @@ requires = ["hatchling"]
 build-backend = "hatchling.build"
 
 [project]
-name = "mcp-server-colab-exec"
-version = "0.2.0"
+name = "mcp-server-colab-exec-pro"
+version = "0.2.1"
 description = "MCP server for executing Python code on Google Colab GPU runtimes (T4/L4) with persistent warm runtime, queue jobs, and smart retry"
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.10"
-authors = [{ name = "Paritosh Dwivedi" }]
+authors = [
+    { name = "Paritosh Dwivedi" },
+    { name = "Hồ Mạnh Linh" }
+]
 keywords = ["mcp", "colab", "gpu", "cuda", "machine-learning"]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -25,6 +28,7 @@ dependencies = [
 ]
 
 [project.scripts]
+mcp-server-colab-exec-pro = "mcp_server_colab_exec.server:main"
 mcp-server-colab-exec = "mcp_server_colab_exec.server:main"
 
 [tool.hatch.build.targets.wheel]
